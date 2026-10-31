@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""
+sweep — disk-sweeper v2：Windows 磁盘管理 CLI（仅标准库）。
+
+在 v1（WizTree CSV 分析）基础上补齐"管理机制"，而不只是"分析工具"：
+
+    doctor    各盘剩余空间体检，低于阈值退出码 1（供计划任务静默调用）
+    scan      磁盘占用分析（WizTree 优先，缺失时退回 Python 扫描），输出 markdown 报告
+    clean     白名单清理（默认 dry-run，--yes 才真删），规则见 cleaners.ini
+    dups      重复文件检测（大小 → 部分哈希 → 全量哈希 三层漏斗），只报告不删除
+    schedule  注册/移除 Windows 每周计划任务（sweep.ps1：静默体检，必要时自动清理+弹窗）
+
+约定（继承 v1 SKILL.md）：
+    - 分析大 CSV 一律 Python 流式解析，不用 PowerShell 遍历
+    - clean 只动 cleaners.ini 白名单，bypass 回收站，被占用文件自动跳过
+    - dups 刻意不做删除，报告出来人工决定
+"""
+import argparse
+import configparser
+import csv
+import datetime
+import fnmatch
+import glob as globmod
+import hashlib
+import os
+import shutil
+import stat as statmod
+import subprocess
+import sys
+import time
+
+REPO = os.path.dirname(os.path.abspath(__file__))
+LOGS = os.path.join(REPO, "logs")
+REPORTS = os.path.join(REPO, "reports")
+CHUNK = 1024 * 1024
+BIG_FILE_THRESHOLD = 300 * 1024 * 1024
+TASK_NAME = "DiskSweeperWeekly"
+
+# ---------------- 基础设施 ----------------
+
+
+def setup_stdout():
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+
+def ensure_dirs():
+    os.makedirs(LOGS, exist_ok=True)
+    os.makedirs(REPORTS, exist_ok=True)
+
+
+def log_line(name, text):
+    ensure_dirs()
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(os.path.join(LOGS, name), "a", encoding="utf-8") as f:
+        f.write(f"{ts}  {text}\n")
+
+
+def human(n):
+    if n >= 2**30:
+        return f"{n / 2**30:.2f} GB"
+    if n >= 2**20:
+        return f"{n / 2**20:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def load_config():
+    """sweep.ini 可选：[general] threshold_gb / drives；[wiztree] path"""
+    cfg = {"threshold_gb": 20.0, "drives": ["C", "D", "E", "F"], "wiztree": ""}
+    path = os.path.join(REPO, "sweep.ini")
+    if os.path.exists(path):
+        cp = configparser.ConfigParser()
+        cp.read(path, encoding="utf-8")
+        if cp.has_section("general"):
+            cfg["threshold_gb"] = cp.getfloat("general", "threshold_gb", fallback=cfg["threshold_gb"])
+            cfg["drives"] = [d.strip().upper() for d in cp.get("general", "drives", fallback="C,D,E,F").split(",") if d.strip()]
+        if cp.has_section("wiztree"):
+            cfg["wiztree"] = os.path.expandvars(cp.get("wiztree", "path", fallback="").strip())
+    env = os.environ.get("SWEEP_WIZTREE")
+    if env:
+        cfg["wiztree"] = os.path.expandvars(env)
+    return cfg
+
+
+def is_reparse(st):
+    attr = getattr(st, "st_file_attributes", 0)
+    return attr & statmod.FILE_ATTRIBUTE_REPARSE_POINT if attr else bool(getattr(st, "st_symlink", False))
+
+
+# ---------------- doctor ----------------
+
+
+def cmd_doctor(args):
+    cfg = load_config()
+    threshold = args.threshold if args.threshold is not None else cfg["threshold_gb"]
+    drives = [d.strip().upper() for d in args.drives.split(",")] if args.drives else cfg["drives"]
+    low = []
+    lines = []
+    for d in drives:
+        try:
+            u = shutil.disk_usage(f"{d}:\\")
+        except OSError:
+            lines.append(f"{d}: 读取失败，跳过")
+            continue
+        free_gb = u.free / 2**30
+        flag = free_gb < threshold
+        line = f"{d}: 剩余 {free_gb:6.1f} / {u.total / 2**30:7.1f} GB ({u.free / u.total * 100:4.1f}%)"
+        if flag:
+            line += f"  [低] 低于阈值 {threshold:g}GB"
+            low.append(d)
+        lines.append(line)
+    text = "\n".join(lines)
+    if not (args.quiet and not low):
+        print(text)
+    log_line("doctor.log", f"threshold={threshold:g}GB low={','.join(low) if low else 'none'} "
+                           + " ".join(f"{d}={shutil.disk_usage(d + ':\\').free / 2**30:.1f}G" for d in drives
+                                      if os.path.exists(f"{d}:\\") and shutil.disk_usage(f"{d}:\\").total > 0))
+    return 1 if low else 0
+
+
+# ---------------- scan ----------------
+
+
+def empty_stats():
+    return {"total": 0, "top": {}, "level2": {}, "bigfiles": [], "exts": {}}
+
+
+def feed(stats, full, size, is_dir):
+    """full 形如 'C:\\foo\\bar'（无尾反斜杠）。深度 = '\\' 个数。"""
+    depth = full.count("\\")
+    if depth == 1:
+        stats["top"][full[2:]] = max(stats["top"].get(full[2:], 0), size)
+    elif depth == 2 and is_dir:
+        key = full[2:]
+        stats["level2"][key] = max(stats["level2"].get(key, 0), size)
+    if not is_dir:
+        ext = os.path.splitext(full)[1].lower() or "(无扩展名)"
+        stats["exts"][ext] = stats["exts"].get(ext, 0) + size
+        if size > BIG_FILE_THRESHOLD:
+            stats["bigfiles"].append((size, full))
+
+
+def walk_stats(base):
+    """Python 引擎：os.scandir 递归聚合。跳过 reparse point（junction/符号链接）防死循环。"""
+    stats = empty_stats()
+    base_len = len(base)
+
+    def rec(dirpath):
+        total = 0
+        try:
+            entries = list(os.scandir(dirpath))
+        except OSError:
+            return 0
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+                if statmod.S_ISDIR(st.st_mode):
+                    if is_reparse(st):
+                        continue
+                    sub = rec(e.path)
+                    total += sub
+                    feed(stats, e.path.rstrip("\\").replace("/", "\\"), sub, True)
+                else:
+                    total += st.st_size
+                    feed(stats, e.path.replace("/", "\\"), st.st_size, False)
+            except OSError:
+                continue
+        return total
+
+    stats["total"] = rec(base + ("\\" if base.endswith(":") else ""))
+    return stats
+
+
+def find_wiztree(cfg):
+    if cfg["wiztree"] and os.path.isfile(cfg["wiztree"]):
+        return cfg["wiztree"]
+    return None
+
+
+def wiztree_stats(exe, drive):
+    csv_path = os.path.join(LOGS, f"wiztree_{drive.lower()}.csv")
+    print(f"[wiztree] 导出 {drive}: → {csv_path}（首次需数秒到数十秒）")
+    try:
+        subprocess.run([exe, f"{drive}:", f"/export={csv_path}", "/quit"],
+                       timeout=300, capture_output=True)
+    except subprocess.TimeoutExpired:
+        print("[wiztree] 导出超时，改用 Python 引擎")
+        return None
+    time.sleep(2)
+    subprocess.run(["taskkill", "/F", "/IM", "WizTree.exe", "/IM", "WizTree64.exe"],
+                   capture_output=True)
+    for _ in range(15):
+        if os.path.exists(csv_path) and os.path.getsize(csv_path) > 100:
+            break
+        time.sleep(1)
+    if not os.path.exists(csv_path):
+        print("[wiztree] 未生成 CSV，改用 Python 引擎")
+        return None
+
+    stats = empty_stats()
+    root_lower = f"{drive}:"
+    with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+        for row in csv.reader(f):
+            if len(row) < 7 or not row[0]:
+                continue
+            full = row[0].rstrip("\\").replace("/", "\\")
+            if not full.lower().startswith(root_lower):
+                continue
+            try:
+                size = int(row[1] or 0)
+                nfolders = int(row[6] or 0)
+            except ValueError:
+                continue
+            if full.lower() == root_lower:
+                stats["total"] = size
+                continue
+            feed(stats, full, size, nfolders > 0)
+    try:
+        os.remove(csv_path)
+    except OSError:
+        pass
+    return stats
+
+
+def cleaner_sizes():
+    """扫描 cleaners.ini 里各白名单路径当前大小，供报告引用。"""
+    rows = []
+    for name, c in load_cleaners().items():
+        total = 0
+        for p in c["paths"]:
+            if c["kind"] == "file":
+                for g in globmod.glob(p):
+                    try:
+                        total += os.path.getsize(g)
+                    except OSError:
+                        pass
+                continue
+            if not os.path.isdir(p):
+                continue
+            for dirpath, dirnames, filenames in os.walk(p, onerror=lambda e: None):
+                for f in filenames:
+                    try:
+                        total += os.path.getsize(os.path.join(dirpath, f))
+                    except OSError:
+                        pass
+        rows.append((name, total))
+    return rows
+
+
+def print_stats(stats, title, base):
+    print(f"\n===== {title} =====")
+    print(f"Total: {stats['total'] / 2**30:.1f} GB")
+
+    def show(label, data, n, is_list=False):
+        print(f"\n-- {label} --")
+        items = sorted(data, reverse=True)[:n] if is_list else \
+            sorted(data.items(), key=lambda x: -x[1])[:n]
+        for it in items:
+            sz, p = it if is_list else (it[1], it[0])
+            print(f"{sz / 2**30:8.2f} GB   {p}")
+
+    show("顶层目录", stats["top"], 25)
+    show("二层目录", stats["level2"], 25)
+    show("最大文件 (>300MB)", stats["bigfiles"], 40, is_list=True)
+    show("扩展名分布", stats["exts"], 15)
+
+
+def write_report(stats, title, base, engine):
+    ensure_dirs()
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+    path = os.path.join(REPORTS, f"scan_{os.path.basename(base).replace(':', '').replace(chr(92), '_')}_{ts}.md")
+    lines = [f"# DiskSweeper 扫描报告 — {title}",
+             f"- 时间：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+             f"- 引擎：{engine}；范围：{base}",
+             f"- 总计：{stats['total'] / 2**30:.2f} GB", ""]
+
+    def section(name, data, n, is_list=False):
+        lines.append(f"## {name}\n")
+        items = sorted(data, reverse=True)[:n] if is_list else \
+            sorted(data.items(), key=lambda x: -x[1])[:n]
+        if not items:
+            lines.append("（无）\n")
+            return
+        for it in items:
+            sz, p = it if is_list else (it[1], it[0])
+            lines.append(f"- {human(sz)}  `{p}`")
+        lines.append("")
+
+    section("顶层目录 TOP", stats["top"], 25)
+    section("二层目录 TOP", stats["level2"], 25)
+    section("最大文件 (>300MB)", stats["bigfiles"], 40, is_list=True)
+    section("扩展名分布", stats["exts"], 15)
+    lines.append("## 可清理候选（cleaners.ini 白名单现状）\n")
+    for name, sz in sorted(cleaner_sizes(), key=lambda x: -x[1]):
+        lines.append(f"- {name}: {human(sz)}")
+    lines.append("")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return path
+
+
+def cmd_scan(args):
+    cfg = load_config()
+    drive = args.drive.upper()
+    base = (args.path or f"{drive}:").rstrip("\\")
+    if len(base) == 1:
+        base += ":"
+    stats = None
+    engine = "python"
+    if args.engine in ("auto", "wiztree"):
+        exe = find_wiztree(cfg)
+        if exe:
+            stats = wiztree_stats(exe, drive)
+            engine = "wiztree"
+        elif args.engine == "wiztree":
+            print("未找到 WizTree（sweep.ini [wiztree] path 或环境变量 SWEEP_WIZTREE），退出")
+            return 2
+        else:
+            print("[引擎] 未配置 WizTree，使用 Python 扫描（大范围会慢，可在 sweep.ini 配置 WizTree 提速）")
+    if stats is None:
+        print(f"[python] 扫描 {base} ...")
+        t0 = time.time()
+        stats = walk_stats(base)
+        print(f"[python] 扫描完成，用时 {time.time() - t0:.0f}s")
+    title = f"{base} 盘分析" if base.endswith(":") else f"{base} 分析"
+    print_stats(stats, title, base)
+    report = write_report(stats, title, base, engine)
+    print(f"\n[报告] {report}")
+    log_line("scan.log", f"{base} engine={engine} total={stats['total'] / 2**30:.1f}G report={report}")
+    return 0
+
+
+# ---------------- clean ----------------
+
+
+def load_cleaners():
+    """cleaners.ini：每节一个清理器。kind=dir|file, mode=contents|whole,
+    paths 逗号分隔, pattern=fnmatch, max_age_days=0 表示不限龄。"""
+    path = os.path.join(REPO, "cleaners.ini")
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(path, encoding="utf-8")
+    cleaners = {}
+    for sec in cp.sections():
+        if cp.getint(sec, "enabled", fallback=1) != 1:
+            continue
+        kind = cp.get(sec, "kind", fallback="dir")
+        paths = [os.path.expandvars(p.strip().rstrip("\\"))
+                 for p in cp.get(sec, "paths", fallback="").split(",") if p.strip()]
+        cleaners[sec] = {
+            "kind": kind,
+            "mode": cp.get(sec, "mode", fallback="contents"),
+            "paths": paths,
+            "pattern": cp.get(sec, "pattern", fallback="*"),
+            "max_age_days": cp.getint(sec, "max_age_days", fallback=0),
+        }
+    return cleaners
+
+
+def collect_candidates(c):
+    """返回 [(abs_path, size, is_dir)]；dir+contents 按文件粒度收集，含目录整体模式。"""
+    cutoff = time.time() - c["max_age_days"] * 86400 if c["max_age_days"] > 0 else float("inf")
+    out = []
+    for p in c["paths"]:
+        if c["kind"] == "file":
+            for g in globmod.glob(p):
+                try:
+                    st = os.stat(g)
+                    if (c["max_age_days"] == 0 or st.st_mtime < cutoff) and fnmatch.fnmatch(os.path.basename(g), c["pattern"]):
+                        out.append((g, st.st_size, False))
+                except OSError:
+                    pass
+            continue
+        if not os.path.isdir(p):
+            continue
+        if c["mode"] == "whole":
+            try:
+                st = os.stat(p)
+                if c["max_age_days"] == 0 or st.st_mtime < cutoff:
+                    out.append((p, dir_size(p), True))
+            except OSError:
+                pass
+            continue
+        for dirpath, dirnames, filenames in os.walk(p, onerror=lambda e: None):
+            for f in filenames:
+                fp = os.path.join(dirpath, f)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                if (c["max_age_days"] == 0 or st.st_mtime < cutoff) and \
+                        fnmatch.fnmatch(os.path.relpath(fp, p), c["pattern"]):
+                    out.append((fp, st.st_size, False))
+    return out
+
+
+def dir_size(p):
+    total = 0
+    for dirpath, _, filenames in os.walk(p, onerror=lambda e: None):
+        for f in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
+
+
+def delete_one(path, is_dir):
+    try:
+        if is_dir:
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+def prune_empty(root):
+    """自底向上删除 root 下变空的子目录（不动 root 本身）。"""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, onerror=lambda e: None):
+        if os.path.abspath(dirpath) == os.path.abspath(root):
+            continue
+        try:
+            os.rmdir(dirpath)  # 仅空目录成功
+        except OSError:
+            pass
+
+
+def cmd_clean(args):
+    cleaners = load_cleaners()
+    if args.only:
+        want = {s.strip() for s in args.only.split(",")}
+        cleaners = {k: v for k, v in cleaners.items() if k in want}
+    if not cleaners:
+        print("没有可用的清理器（检查 cleaners.ini / --only）")
+        return 2
+    free_before = shutil.disk_usage(os.path.expandvars("%SystemDrive%\\")).free
+    plan = {}
+    for name, c in cleaners.items():
+        cand = collect_candidates(c)
+        if cand:
+            plan[name] = (c, cand)
+    total_bytes = sum(sz for _, cand in plan.values() for _, sz, _ in cand)
+    total_cnt = sum(len(cand) for _, cand in plan.values())
+    mode_txt = "实际清理" if args.yes else "dry-run 预览（加 --yes 执行）"
+    print(f"== clean {mode_txt}：{len(plan)} 个清理器，{total_cnt} 项，合计 {human(total_bytes)} ==\n")
+    summary = {}
+    for name, (c, cand) in plan.items():
+        cnt = 0
+        freed = 0
+        skipped = 0
+        for path, size, is_dir in cand:
+            if not args.quiet:
+                print(f"  [{name}] {human(size)}  {path}")
+            if args.yes:
+                if delete_one(path, is_dir):
+                    cnt += 1
+                    freed += size
+                else:
+                    skipped += 1
+        if args.yes and c["kind"] == "dir" and c["mode"] == "contents":
+            for p in c["paths"]:
+                if os.path.isdir(p):
+                    prune_empty(p)
+        summary[name] = (cnt, freed, skipped)
+        tail = f"删除 {cnt} 项 {human(freed)}，跳过(占用) {skipped}" if args.yes else f"将删除 {len(cand)} 项 {human(sum(s for _, s, _ in cand))}"
+        print(f"[{name}] {tail}\n")
+    free_after = shutil.disk_usage(os.path.expandvars("%SystemDrive%\\")).free
+    if args.yes:
+        print(f"系统盘剩余空间：{human(free_before)} → {human(free_after)}"
+              + ("（占用文件延迟释放属正常，重启后到账）" if free_after < free_before + total_bytes else ""))
+    log_line("clean.log",
+             f"mode={'apply' if args.yes else 'dryrun'} items={total_cnt} bytes={total_bytes} "
+             f"summary={ {k: v for k, v in summary.items()} }")
+    return 0
+
+
+# ---------------- dups ----------------
+
+
+def iter_files(root, min_size):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+        dirnames[:] = [d for d in dirnames
+                       if not is_reparse_safe(os.path.join(dirpath, d))]
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            try:
+                sz = os.path.getsize(fp)
+                if sz >= min_size:
+                    yield fp, sz
+            except OSError:
+                pass
+
+
+def is_reparse_safe(path):
+    try:
+        return is_reparse(os.stat(path, follow_symlinks=False))
+    except OSError:
+        return True
+
+
+def partial_hash(path, size):
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as f:
+        head = f.read(65536)
+        h.update(head)
+        if size > 65536:
+            f.seek(-65536, os.SEEK_END)
+            h.update(f.read())
+    return h.digest()
+
+
+def full_hash(path):
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(CHUNK)
+            if not b:
+                break
+            h.update(b)
+    return h.digest()
+
+
+def group_by(items, keyfn):
+    g = {}
+    for it in items:
+        g.setdefault(keyfn(it), []).append(it)
+    return {k: v for k, v in g.items() if len(v) > 1}
+
+
+def cmd_dups(args):
+    root = os.path.abspath(args.dir)
+    if not os.path.isdir(root):
+        print(f"目录不存在：{root}")
+        return 2
+    min_size = int(args.min_size * 2**20)
+    print(f"[dups] 阶段 1/3 按大小分组（>= {args.min_size:g}MB）...")
+    by_size = group_by(list(iter_files(root, min_size)), lambda x: x[1])
+    print(f"[dups]   {len(by_size)} 组同大小候选")
+    print("[dups] 阶段 2/3 部分哈希（首尾 64KB）...")
+    stage2 = []
+    for sz, items in by_size.items():
+        try:
+            for it in group_by(items, lambda x: partial_hash(x[0], x[1])).values():
+                stage2.append(it)
+        except OSError:
+            continue
+    print(f"[dups]   {len(stage2)} 组进入全量哈希")
+    print("[dups] 阶段 3/3 全量哈希...")
+    groups = []
+    for items in stage2:
+        try:
+            for g in group_by(items, lambda x: full_hash(x[0])).values():
+                groups.append(sorted(g))
+        except OSError:
+            continue
+    groups.sort(key=lambda g: -(g[0][1] * (len(g) - 1)))
+    waste = sum(g[0][1] * (len(g) - 1) for g in groups)
+    print(f"\n== 发现 {len(groups)} 组重复，可释放 {human(waste)} ==\n")
+    for g in groups[:args.max_groups]:
+        print(f"[{human(g[0][1])} x{len(g)}]  可省 {human(g[0][1] * (len(g) - 1))}")
+        for fp, _ in g:
+            print(f"    {fp}")
+        print()
+    ensure_dirs()
+    with open(os.path.join(REPORTS, f"dups_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.md"),
+              "w", encoding="utf-8") as f:
+        f.write(f"# 重复文件报告 — {root}\n\n共 {len(groups)} 组，可释放 {human(waste)}。\n\n")
+        for g in groups:
+            f.write(f"- [{human(g[0][1])}] x{len(g)}\n")
+            for fp, _ in g:
+                f.write(f"  - `{fp}`\n")
+    print("[报告] 已写入 reports/（dups 刻意不删除，请人工决定）")
+    return 0
+
+
+# ---------------- schedule ----------------
+
+
+def ps1_path():
+    return os.path.join(REPO, "sweep.ps1")
+
+
+def run_schtasks(*argv):
+    """schtasks 输出跟随系统 OEM 代码页（中文系统 GBK），按字节捕获后自行解码。"""
+    r = subprocess.run(["schtasks", *argv], capture_output=True)
+    out = r.stdout + r.stderr
+    for enc in ("utf-8", "gbk"):
+        try:
+            return r.returncode, out.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return r.returncode, out.decode("utf-8", errors="replace")
+
+
+def cmd_schedule(args):
+    tr = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{ps1_path()}"'
+    if args.status:
+        rc, out = run_schtasks("/Query", "/TN", TASK_NAME)
+        print(out if rc == 0 else f"任务 {TASK_NAME} 未注册")
+        return rc
+    if args.remove:
+        rc, out = run_schtasks("/Delete", "/TN", TASK_NAME, "/F")
+        print(out)
+        return rc
+    if args.run:
+        rc, out = run_schtasks("/Run", "/TN", TASK_NAME)
+        print(out)
+        return rc
+    if not os.path.isfile(ps1_path()):
+        print(f"缺少 {ps1_path()}")
+        return 2
+    rc, out = run_schtasks("/Create", "/F", "/TN", TASK_NAME, "/SC", "WEEKLY",
+                           "/D", "SUN", "/ST", "19:00", "/TR", tr)
+    print(out)
+    if rc == 0:
+        print(f"\n已注册每周日 19:00 静默体检。手动试跑：python sweep.py schedule --run"
+              f"\n移除：python sweep.py schedule --remove")
+    return r.returncode
+
+
+# ---------------- 入口 ----------------
+
+
+def main():
+    setup_stdout()
+    p = argparse.ArgumentParser(prog="sweep", description="disk-sweeper v2 磁盘管理 CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    d = sub.add_parser("doctor", help="各盘剩余空间体检，低于阈值退出码 1")
+    d.add_argument("-t", "--threshold", type=float, default=None, help="阈值 GB（默认读 sweep.ini，20）")
+    d.add_argument("-d", "--drives", default=None, help="逗号分隔，如 C,E（默认读 sweep.ini）")
+    d.add_argument("-q", "--quiet", action="store_true", help="健康时完全不输出")
+    d.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("scan", help="磁盘占用分析并出 markdown 报告")
+    s.add_argument("drive", nargs="?", default="C", help="盘符（默认 C）")
+    s.add_argument("--path", default=None, help="只扫描该子目录（Python 引擎），如 C:\\Users\\me")
+    s.add_argument("--engine", choices=["auto", "wiztree", "python"], default="auto")
+    s.set_defaults(fn=cmd_scan)
+
+    c = sub.add_parser("clean", help="白名单清理（默认 dry-run）")
+    c.add_argument("--yes", action="store_true", help="真删（默认只预览）")
+    c.add_argument("--only", default=None, help="只跑指定清理器，逗号分隔")
+    c.add_argument("-q", "--quiet", action="store_true", help="不逐项列出文件")
+    c.set_defaults(fn=cmd_clean)
+
+    u = sub.add_parser("dups", help="重复文件检测（只报告不删除）")
+    u.add_argument("dir", help="要查重的目录")
+    u.add_argument("--min-size", type=float, default=20, help="忽略小于此 MB 的文件（默认 20）")
+    u.add_argument("--max-groups", type=int, default=40)
+    u.set_defaults(fn=cmd_dups)
+
+    t = sub.add_parser("schedule", help="注册/管理每周计划任务")
+    t.add_argument("--remove", action="store_true")
+    t.add_argument("--run", action="store_true")
+    t.add_argument("--status", action="store_true")
+    t.set_defaults(fn=cmd_schedule)
+
+    args = p.parse_args()
+    sys.exit(args.fn(args))
+
+
+if __name__ == "__main__":
+    main()

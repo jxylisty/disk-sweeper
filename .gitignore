@@ -1,0 +1,4 @@
+logs/
+reports/
+__pycache__/
+*.csv

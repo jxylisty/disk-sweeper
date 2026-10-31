@@ -2,7 +2,9 @@
 
 快速定位磁盘空间被什么占用，并输出**可直接照做**的可清理项目清单。
 
-使用 **WizTree** 秒级导出文件清单 → 用 **Python** 流式解析 → 生成可清理清单 → 保守清理。
+v2 起从「分析工具」升级为「管理机制」：`sweep` CLI 提供体检、扫描、白名单清理、查重、计划任务五个子命令——磁盘低于阈值才打扰你，其余时间静默。
+
+使用 **WizTree** 秒级导出文件清单（可选，未配置时退回内置 Python 扫描）→ 用 **Python** 流式解析 → 生成可清理清单 → 保守清理。
 
 > **为什么用 Python？** PowerShell 逐行解析几十万行的导出 CBV 会超时卡死；Python 用 `csv` 标准库流式读取秒级完成。
 
@@ -12,8 +14,41 @@
 - **一站式分析**：顶层目录 / 二层目录 / 最大文件 / 扩展名分布 四个维度聚合
 - **极保守清理**：只清白名单缓存，绝不主动触碰系统文件，大规模删除前提示确认
 - **跨盘支持**：一个命令同时分析 C/D/E… 任意多盘
+- **阈值门调度**（v2）：`doctor` 健康时静默退出，计划任务每周静默体检，磁盘红了才自动清理并弹 toast
+- **重复文件检测**（v2）：大小 → 部分哈希 → 全量哈希 三层漏斗，只报告不删除
 
-## 🚀 快速开始
+## 🚀 快速开始（v2 CLI）
+
+```powershell
+# 体检：各盘剩余空间，低于阈值时退出码 1（供脚本/计划任务判断）
+python sweep.py doctor -q
+
+# 扫描分析：输出终端报表 + reports/ 下的 markdown 报告
+python sweep.py scan C            # 配置 WizTree 后秒级；未配置用 Python 引擎
+python sweep.py scan --path "C:\Users\me\Downloads"   # 只扫某个子目录
+
+# 白名单清理：默认 dry-run 预览，--yes 才真删；规则在 cleaners.ini
+python sweep.py clean
+python sweep.py clean --yes --quiet
+
+# 重复文件检测：只报告，删除由人工决定
+python sweep.py dups "D:\Downloads" --min-size 20
+
+# 计划任务：每周日 19:00 静默体检，磁盘低于阈值才自动清理+弹窗
+python sweep.py schedule          # 注册
+python sweep.py schedule --status # 查看
+python sweep.py schedule --run    # 手动触发一次
+python sweep.py schedule --remove # 移除
+```
+
+配置文件（均有合理默认值，可不填）：
+
+- `sweep.ini`：`threshold_gb` 阈值、`drives` 检查的盘、WizTree 路径
+- `cleaners.ini`：清理白名单（pip/npm 缓存、Temp 等；含 `enabled`/`pattern`/`max_age_days`）
+
+安全约定：`clean` 只动 `cleaners.ini` 白名单且默认 dry-run；计划任务自动清理同样只走白名单；清理前后记录剩余空间并写入 `logs/`。
+
+## 🚀 快速开始（v1 分析流程）
 
 ### 前提
 - Windows + Python 3.8+
@@ -37,6 +72,7 @@ $env:PYTHONIOENCODING="utf-8"; python scripts\analyze_wiztree.py
 ```
 
 2'. 或作为 **TRAE / Agent skill** 使用：将 `SKILL.md` 放入 `.trae/skills/disk-space-analyzer/`，Agent 会在用户说"XX 盘满了"时自动按流程执行。
+
 
 ## 📦 项目结构
 
