@@ -184,14 +184,24 @@ def find_wiztree(cfg):
 def wiztree_stats(exe, drive):
     csv_path = os.path.join(LOGS, f"wiztree_{drive.lower()}.csv")
     print(f"[wiztree] 导出 {drive}: → {csv_path}（首次需数秒到数十秒）")
+    # WizTree 是 GUI 程序，subprocess 直接调用会瞬间返回、CSV 未写完。
+    # 必须走 PowerShell Start-Process -Wait（SKILL.md v1 已记录此坑）。
+    # 参数坑：-ArgumentList 里不能给参数套内层引号——WizTree 会把带引号的
+    # /export=... 当无效参数，静默退化成 2 列格式导出（缺 5 列导致解析全跳过）。
+    # 路径用正斜杠避开空格/引号问题，WizTree 接受。
+    ps_cmd = (
+        f"Start-Process -FilePath '{exe}' -ArgumentList "
+        f"'{drive}:','/export={csv_path.replace(chr(92), '/')}','/quit' -Wait"
+    )
     try:
-        subprocess.run([exe, f"{drive}:", f"/export={csv_path}", "/quit"],
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd],
                        timeout=300, capture_output=True)
     except subprocess.TimeoutExpired:
         print("[wiztree] 导出超时，改用 Python 引擎")
         return None
     time.sleep(2)
-    subprocess.run(["taskkill", "/F", "/IM", "WizTree.exe", "/IM", "WizTree64.exe"],
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    "Get-Process -Name 'WizTree*','WizTree64*' -ErrorAction SilentlyContinue | Stop-Process -Force"],
                    capture_output=True)
     for _ in range(15):
         if os.path.exists(csv_path) and os.path.getsize(csv_path) > 100:
@@ -202,7 +212,7 @@ def wiztree_stats(exe, drive):
         return None
 
     stats = empty_stats()
-    root_lower = f"{drive}:"
+    root_lower = f"{drive}:".lower()
     with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
         for row in csv.reader(f):
             if len(row) < 7 or not row[0]:
