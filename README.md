@@ -16,6 +16,7 @@ v2 起从「分析工具」升级为「管理机制」：`sweep` CLI 提供体�
 - **跨盘支持**：一个命令同时分析 C/D/E… 任意多盘
 - **阈值门调度**（v2）：`doctor` 健康时静默退出，计划任务每周静默体检，磁盘红了才自动清理并弹 toast
 - **重复文件检测**（v2）：大小 → 部分哈希 → 全量哈希 三层漏斗，只报告不删除
+- **构建垃圾识别**（v2）：找出 `release-20261122` 这类反复发版堆出来的快照目录，A 档快照可删、B 档项目缓存仅提示，避免误删正在用的增量编译缓存
 
 ## 🚀 快速开始（v2 CLI）
 
@@ -33,6 +34,11 @@ python sweep.py clean --yes --quiet
 
 # 重复文件检测：只报告，删除由人工决定
 python sweep.py dups "D:\Downloads" --min-size 20
+
+# 构建垃圾：查找带日期的快照目录（发版反复构建堆出来的），默认 dry-run
+python sweep.py buildgarbage D:\                  # 扫整个 D 盘
+python sweep.py buildgarbage "D:\my-project"      # 只扫某个项目
+python sweep.py buildgarbage D:\ --yes            # 真删 A 档
 
 # 计划任务：每周日 19:00 静默体检，磁盘低于阈值才自动清理+弹窗
 python sweep.py schedule          # 注册

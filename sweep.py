@@ -23,6 +23,7 @@ import fnmatch
 import glob as globmod
 import hashlib
 import os
+import re
 import shutil
 import stat as statmod
 import subprocess
@@ -633,6 +634,180 @@ def cmd_schedule(args):
     return r.returncode
 
 
+# ---------------- buildgarbage ----------------
+
+# 构建产物目录名（不含日期快照逻辑，单列出来做 B 档提示）
+BUILD_LEAVES = {"target", "node_modules", ".venv", "venv", "__pycache__",
+                ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build",
+                ".next", ".nuxt", "obj", "bin"}
+# A 档：带日期命名的快照/构建目录，删了只影响「重新构建」，不影响源码
+# 必须同时满足：有明确的日期 8 位数字 AND (带构建关键词前缀 OR 独立日期名)
+SNAPSHOT_RE = re.compile(
+    r"^(?:"
+    r"(?:release|build|dist|snapshot|snap|bak|backup|scratch)[-_.]?(?:19|20)\d{6}"  # release-20261122
+    r"|(?:19|20)\d{6}"                                                            # 20261122
+    r")(?:[-_.].*)?$",                                                            # -ui-fix / .1
+    re.IGNORECASE,
+)
+# 无日期但语义明确是临时/废弃目录
+JUNK_NAMES = {"_scratch", "scratch", "_tmp", "_temp", ".tmp", ".temp",
+              "old", "_old", "bak", "_bak", "deprecated"}
+BUILD_MARKERS = {"target", "node_modules", ".venv", "venv", "dist", "build",
+                 ".next", ".nuxt", "obj", "__pycache__"}
+
+
+def dir_usage(p):
+    """返回 (总字节, 是否含构建产物标记)。不跟随 reparse point。"""
+    total = 0
+    has_marker = False
+    stack = [p]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = os.scandir(cur)
+        except OSError:
+            continue
+        with entries as it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if statmod.S_ISDIR(st.st_mode):
+                    if is_reparse(st):
+                        continue
+                    stack.append(e.path)
+                    if e.name.lower() in BUILD_MARKERS:
+                        has_marker = True
+                else:
+                    total += st.st_size
+    return total, has_marker
+
+
+def looks_like_snapshot(path):
+    """只看目录自身的名字（不看路径）。返回 (是否快照, 命中的名字)。"""
+    name = os.path.basename(path.rstrip(os.sep))
+    if name.lower() in JUNK_NAMES:
+        return True, name
+    if SNAPSHOT_RE.match(name):
+        return True, name
+    return False, ""
+
+
+def inner_snapshot_children(path):
+    """列出 path 下一层里命中的日期快照子目录：[full_path, ...]"""
+    out = []
+    try:
+        entries = os.scandir(path)
+    except OSError:
+        return out
+    with entries as it:
+        for e in it:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if looks_like_snapshot(e.path)[0]:
+                out.append(e.path)
+    return out
+
+
+def cmd_buildgarbage(args):
+    roots = [os.path.abspath(d) for d in args.dirs] if args.dirs else \
+        [f"{d}:\\" for d in load_config()["drives"] if os.path.exists(f"{d}:\\")]
+    min_bytes = int(args.min_size * 2**20)
+    plan_a = []   # (path, 命中名, size, has_target)
+    plan_b = []   # (path, leaf, size) 仅提示
+    scanned = 0
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+            # 跳过系统目录与 reparse
+            skip = {rf"{root.rstrip(chr(92)).lower()}\windows",
+                    rf"{root.rstrip(chr(92)).lower()}\$recycle.bin",
+                    rf"{root.rstrip(chr(92)).lower()}\system volume information"}
+            dirnames[:] = [d for d in dirnames
+                           if not is_reparse_safe(os.path.join(dirpath, d))
+                           and os.path.join(dirpath, d).lower() not in skip]
+            scanned += 1
+            for d in list(dirnames):
+                full = os.path.join(dirpath, d)
+                is_snap, hit = looks_like_snapshot(full)
+                if is_snap:
+                    size, has_marker = dir_usage(full)
+                    if size >= min_bytes:
+                        plan_a.append((full, hit, size, has_marker))
+                    dirnames.remove(d)   # 已判定为快照，不再深入
+                elif d.lower() in BUILD_MARKERS:
+                    # dist/build 里可能藏着日期快照（这正是最容易漏的坑）
+                    snaps = inner_snapshot_children(full)
+                    if snaps:
+                        others = [x for x in os.listdir(full)
+                                  if os.path.join(full, x) not in snaps] \
+                            if os.path.isdir(full) else []
+                        if not others:
+                            # 整个目录就是快照集合 → A 档整删
+                            size, has_marker = dir_usage(full)
+                            if size >= min_bytes:
+                                plan_a.append((full, f"{d}/<日期快照>", size, has_marker))
+                            dirnames.remove(d)
+                            continue
+                        # 混装：只把里面的快照列为 A 档
+                        for s in snaps:
+                            size, has_marker = dir_usage(s)
+                            if size >= min_bytes:
+                                plan_a.append((s, os.path.basename(s), size, has_marker))
+                    size, _ = dir_usage(full)
+                    if size >= min_bytes:
+                        plan_b.append((full, d, size))
+                    dirnames.remove(d)
+    plan_a.sort(key=lambda x: -x[2])
+    plan_b.sort(key=lambda x: -x[2])
+    total_a = sum(x[2] for x in plan_a)
+    total_b = sum(x[2] for x in plan_b)
+    mode = "实际删除" if args.yes else "dry-run 预览（加 --yes 执行）"
+    print(f"== buildgarbage {mode}：扫描 {scanned} 个目录 ==\n")
+    print(f"【A 档】带日期的构建快照 — 可安全删除（只影响重新构建）")
+    print(f"  共 {len(plan_a)} 项，合计 {human(total_a)}")
+    if not plan_a:
+        print("  （无）")
+    for p, hit, sz, has_target in plan_a:
+        tag = "含编译缓存" if has_target else "无编译缓存"
+        print(f"  {human(sz):>9}  [{tag}]  {p}")
+    if args.yes and plan_a:
+        freed = 0
+        ok = fail = 0
+        for p, _, sz, _ in plan_a:
+            try:
+                shutil.rmtree(p)
+                freed += sz
+                ok += 1
+            except OSError:
+                fail += 1
+        print(f"\n  已删除 {ok} 项，释放 {human(freed)}" + (f"，失败 {fail} 项（被占用）" if fail else ""))
+        log_line("buildgarbage.log", f"deleted={ok} freed={freed} failed={fail}")
+    print(f"\n【B 档】项目构建缓存 — 建议保留（删了下次编译要重来）")
+    print(f"  共 {len(plan_b)} 项，合计 {human(total_b)}")
+    for p, leaf, sz in plan_b[:args.max_items]:
+        print(f"  {human(sz):>9}  [{leaf}]  {p}")
+    if len(plan_b) > args.max_items:
+        print(f"  ... 还有 {len(plan_b) - args.max_items} 项")
+    print(f"\n合计可回收（A 档）: {human(total_a)}")
+    if not args.yes and total_a > 0:
+        print("确认无误后执行：python sweep.py buildgarbage --yes")
+    ensure_dirs()
+    with open(os.path.join(REPORTS, f"buildgarbage_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.md"),
+              "w", encoding="utf-8") as f:
+        f.write(f"# 构建垃圾报告\n\n- 时间：{datetime.datetime.now():%Y-%m-%d %H:%M}\n")
+        f.write(f"- A 档（可删）：{len(plan_a)} 项，{human(total_a)}\n\n")
+        for p, hit, sz, has_target in plan_a:
+            f.write(f"- {human(sz)}  `{p}`  (命中 `{hit}`)\n")
+        f.write(f"\n## B 档（建议保留）{len(plan_b)} 项，{human(total_b)}\n\n")
+        for p, leaf, sz in plan_b:
+            f.write(f"- {human(sz)}  `{p}`  ({leaf})\n")
+    return 0
+
+
 # ---------------- 入口 ----------------
 
 
@@ -664,6 +839,13 @@ def main():
     u.add_argument("--min-size", type=float, default=20, help="忽略小于此 MB 的文件（默认 20）")
     u.add_argument("--max-groups", type=int, default=40)
     u.set_defaults(fn=cmd_dups)
+
+    b = sub.add_parser("buildgarbage", help="查找带日期的构建快照（默认 dry-run）")
+    b.add_argument("dirs", nargs="*", help="要扫描的目录（默认 sweep.ini 的 drives）")
+    b.add_argument("--yes", action="store_true", help="真删 A 档（默认只预览）")
+    b.add_argument("--min-size", type=float, default=100, help="忽略小于此 MB 的目录（默认 100）")
+    b.add_argument("--max-items", type=int, default=20, help="B 档最多显示几项")
+    b.set_defaults(fn=cmd_buildgarbage)
 
     t = sub.add_parser("schedule", help="注册/管理每周计划任务")
     t.add_argument("--remove", action="store_true")
