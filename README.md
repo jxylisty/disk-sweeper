@@ -54,6 +54,21 @@ python sweep.py schedule --remove # 移除
 
 安全约定：`clean` 只动 `cleaners.ini` 白名单且默认 dry-run；计划任务自动清理同样只走白名单；清理前后记录剩余空间并写入 `logs/`。
 
+### 已验证的白名单清理项
+
+以下规则都在真机上验证过「删了不影响使用」：
+
+| 规则 | 内容 | 为什么安全 |
+|---|---|---|
+| `user-temp` | `%TEMP%` 14 天前文件 | 系统临时文件 |
+| `npm-cache` / `pip-cache` | 包管理器缓存 | 重新安装时自动下载 |
+| `codex-runtime-cache` | Codex 旧版运行时 | 新版装好后旧目录无用 |
+| `nvidia-shader-cache` | `DXCache` / `GLCache` | 游戏/桌面重新编译着色器 |
+| `conda-pkgs` | `D:\anaconda\pkgs` 30 天前 | conda 包缓存，可再生 |
+| `rust-target-cache` | Rust `target/`（默认关闭） | 源码在，删了重编译 |
+
+手工清过一次但没进白名单的（需要人工判断，不适合自动化）：VS Code 升级失败的 UUID 扩展目录、`.git` 里未被引用的对象（`git gc`）、Electron 应用的旧版安装包、`Claude.exe.bak-*` 补丁备份。
+
 ## 🚀 快速开始（v1 分析流程）
 
 ### 前提

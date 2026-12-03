@@ -644,7 +644,10 @@ BUILD_LEAVES = {"target", "node_modules", ".venv", "venv", "__pycache__",
 # 必须同时满足：有明确的日期 8 位数字 AND (带构建关键词前缀 OR 独立日期名)
 SNAPSHOT_RE = re.compile(
     r"^(?:"
-    r"(?:release|build|dist|snapshot|snap|bak|backup|scratch)[-_.]?(?:19|20)\d{6}"  # release-20261122
+    # release-20261122 / free-release-20261125-da461fe / pro-candidate-20261124-xxx
+    r"(?:[a-z]+[-_]){0,3}"
+    r"(?:release|build|dist|snapshot|snap|bak|backup|scratch|candidate)"
+    r"[-_.]?(?:19|20)\d{6}"
     r"|(?:19|20)\d{6}"                                                            # 20261122
     r")(?:[-_.].*)?$",                                                            # -ui-fix / .1
     re.IGNORECASE,
@@ -687,10 +690,16 @@ def dir_usage(p):
 def looks_like_snapshot(path):
     """只看目录自身的名字（不看路径）。返回 (是否快照, 命中的名字)。"""
     name = os.path.basename(path.rstrip(os.sep))
-    if name.lower() in JUNK_NAMES:
+    low = name.lower()
+    if low in JUNK_NAMES:
         return True, name
     if SNAPSHOT_RE.match(name):
         return True, name
+    # 日期结尾型：integrity-main-20261116 / build-foo-20261116（前缀含构建关键词）
+    if re.match(r"^(?:[a-z0-9]+[-_.]){1,4}(?:19|20)\d{6}$", low):
+        if any(k in low for k in ("integrity", "release", "build", "dist",
+                                  "main", "candidate", "snapshot", "setup")):
+            return True, name
     return False, ""
 
 
