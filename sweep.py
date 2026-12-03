@@ -70,14 +70,15 @@ def human(n):
 
 
 def load_config():
-    """sweep.ini 可选：[general] threshold_gb / drives；[wiztree] path"""
-    cfg = {"threshold_gb": 20.0, "drives": ["C", "D", "E", "F"], "wiztree": ""}
+    """sweep.ini 可选：[general] threshold_gb / threshold_pct / drives；[wiztree] path"""
+    cfg = {"threshold_gb": 20.0, "threshold_pct": 10.0, "drives": ["C", "D", "E", "F"], "wiztree": ""}
     path = os.path.join(REPO, "sweep.ini")
     if os.path.exists(path):
         cp = configparser.ConfigParser()
         cp.read(path, encoding="utf-8")
         if cp.has_section("general"):
             cfg["threshold_gb"] = cp.getfloat("general", "threshold_gb", fallback=cfg["threshold_gb"])
+            cfg["threshold_pct"] = cp.getfloat("general", "threshold_pct", fallback=cfg["threshold_pct"])
             cfg["drives"] = [d.strip().upper() for d in cp.get("general", "drives", fallback="C,D,E,F").split(",") if d.strip()]
         if cp.has_section("wiztree"):
             cfg["wiztree"] = os.path.expandvars(cp.get("wiztree", "path", fallback="").strip())
@@ -98,6 +99,7 @@ def is_reparse(st):
 def cmd_doctor(args):
     cfg = load_config()
     threshold = args.threshold if args.threshold is not None else cfg["threshold_gb"]
+    threshold_pct = args.threshold_pct if args.threshold_pct is not None else cfg["threshold_pct"]
     drives = [d.strip().upper() for d in args.drives.split(",")] if args.drives else cfg["drives"]
     low = []
     lines = []
@@ -108,16 +110,27 @@ def cmd_doctor(args):
             lines.append(f"{d}: 读取失败，跳过")
             continue
         free_gb = u.free / 2**30
-        flag = free_gb < threshold
-        line = f"{d}: 剩余 {free_gb:6.1f} / {u.total / 2**30:7.1f} GB ({u.free / u.total * 100:4.1f}%)"
+        free_pct = u.free / u.total * 100
+        # 两个阈值任一触发就算低：绝对量管小盘，百分比管大盘
+        # （293GB 的盘剩 24GB 只有 8%，只看 20GB 绝对值会误判成健康）
+        below_gb = free_gb < threshold
+        below_pct = free_pct < threshold_pct
+        flag = below_gb or below_pct
+        line = f"{d}: 剩余 {free_gb:6.1f} / {u.total / 2**30:7.1f} GB ({free_pct:4.1f}%)"
         if flag:
-            line += f"  [低] 低于阈值 {threshold:g}GB"
+            reasons = []
+            if below_gb:
+                reasons.append(f"低于 {threshold:g}GB")
+            if below_pct:
+                reasons.append(f"低于 {threshold_pct:g}%")
+            line += "  [低] " + " / ".join(reasons)
             low.append(d)
         lines.append(line)
     text = "\n".join(lines)
     if not (args.quiet and not low):
         print(text)
-    log_line("doctor.log", f"threshold={threshold:g}GB low={','.join(low) if low else 'none'} "
+    log_line("doctor.log", f"threshold={threshold:g}GB/{threshold_pct:g}% "
+                           f"low={','.join(low) if low else 'none'} "
                            + " ".join(f"{d}={shutil.disk_usage(d + ':\\').free / 2**30:.1f}G" for d in drives
                                       if os.path.exists(f"{d}:\\") and shutil.disk_usage(f"{d}:\\").total > 0))
     return 1 if low else 0
@@ -826,7 +839,8 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("doctor", help="各盘剩余空间体检，低于阈值退出码 1")
-    d.add_argument("-t", "--threshold", type=float, default=None, help="阈值 GB（默认读 sweep.ini，20）")
+    d.add_argument("-t", "--threshold", type=float, default=None, help="绝对阈值 GB（默认读 sweep.ini，20）")
+    d.add_argument("--threshold-pct", type=float, default=None, help="百分比阈值（默认读 sweep.ini，10）")
     d.add_argument("-d", "--drives", default=None, help="逗号分隔，如 C,E（默认读 sweep.ini）")
     d.add_argument("-q", "--quiet", action="store_true", help="健康时完全不输出")
     d.set_defaults(fn=cmd_doctor)

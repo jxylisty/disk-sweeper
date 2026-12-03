@@ -34,41 +34,33 @@ New-Item -ItemType Directory -Force -Path (Join-Path $repo "logs") | Out-Null
 Write-Log "=== task start ==="
 
 # ---- 阈值门：健康则静默退出 ----
+# 阈值判断统一交给 python doctor（绝对值 + 百分比双阈值），避免这里重复实现一套
 $cfg = Join-Path $repo "sweep.ini"
-$threshold = 20.0
-if (Test-Path $cfg) {
-    $m = Select-String -Path $cfg -Pattern "^\s*threshold_gb\s*=\s*([\d.]+)"
-    if ($m) { $threshold = [double]$m.Matches[0].Groups[1].Value }
-}
-$drives = @("C", "D", "E", "F")
-if (Test-Path $cfg) {
-    $m = Select-String -Path $cfg -Pattern "^\s*drives\s*=\s*(.+)$"
-    if ($m) { $drives = ($m.Matches[0].Groups[1].Value -split ",") | ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ } }
-}
+$doctorOut = & $py (Join-Path $repo "sweep.py") doctor 2>&1
+$doctorCode = $LASTEXITCODE
+Write-Log ("doctor(" + $doctorCode + "): " + ($doctorOut -join " | "))
 
+if ($doctorCode -eq 0) { Write-Log "healthy, exit silently"; exit 0 }
+
+# 从 doctor 输出里提取被判低的盘符（形如 "D: 剩余 ... [低]"）
 $low = @()
-$info = @()
-foreach ($d in $drives) {
-    $v = Get-PSDrive $d -ErrorAction SilentlyContinue
-    if (-not $v) { continue }
-    $freeGb = [math]::Round($v.Free / 1GB, 1)
-    $info += "${d}: ${freeGb}G free"
-    if ($v.Free / 1GB -lt $threshold) { $low += $d }
+foreach ($line in $doctorOut) {
+    if ($line -match '^([A-Z]):.*\[低\]') { $low += $matches[1] }
 }
-Write-Log ("doctor: " + ($info -join " | ") + " threshold=${threshold}G low=" + ($(if ($low) { $low -join "," } else { "none" })))
-
-if (-not $low) { Write-Log "healthy, exit silently"; exit 0 }
+if (-not $low) { Write-Log "doctor said low but no drive parsed; exit"; exit 0 }
+Write-Log ("low disks: " + ($low -join ","))
 
 # ---- 白名单静默清理（无确认；规则全部来自 cleaners.ini 白名单）----
-Write-Log "low disks: $($low -join ','). running silent clean..."
 $out = & $py (Join-Path $repo "sweep.py") clean --yes --quiet 2>&1
 Write-Log ($out | Select-Object -Last 8 | Out-String).Trim()
 
-# ---- 清理后复查，仍低才弹通知 ----
+# ---- 清理后复查，仍低才弹通知（同样交给 doctor 判定）----
+$recheck = & $py (Join-Path $repo "sweep.py") doctor 2>&1
 $stillLow = @()
-foreach ($d in $low) {
-    $v = Get-PSDrive $d -ErrorAction SilentlyContinue
-    if ($v -and $v.Free / 1GB -lt $threshold) { $stillLow += "${d}=$([math]::Round($v.Free/1GB,1))G" }
+foreach ($line in $recheck) {
+    if ($line -match '^([A-Z]): 剩余\s+([\d.]+) /\s+[\d.]+ GB.*\[低\]') {
+        $stillLow += "$($matches[1])=$($matches[2])G"
+    }
 }
 if ($stillLow) {
     Write-Log "still low after clean: $($stillLow -join ', ')"
